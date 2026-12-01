@@ -72,31 +72,41 @@ def extract_gpa(text):
 def skill_similarity(skill1, skill2):
     return SequenceMatcher(None, skill1, skill2).ratio()
 
-# Compute skill match score with a minimum threshold
-def skill_match_score(job_query, resume_skills):
-    job_words = job_query.lower().split()
-    resume_words = resume_skills.lower().split()
+# Lowercase word tokens (keeps things like "c++" and "c#")
+def tokenize(text):
+    return re.findall(r"[a-z0-9+#]+", str(text).lower())
 
-    # Compute similarity for each skill in resume against job query
-    match_scores = [max(skill_similarity(skill, job_word) for job_word in job_words) for skill in resume_words]
+# Filler words in a job description that are not skills
+STOPWORDS = {"a", "an", "and", "or", "the", "of", "in", "on", "with", "for", "to", "s",
+             "years", "year", "experience", "bachelor", "bachelors", "master", "masters",
+             "degree", "plus", "required", "preferred"}
 
-    score = sum(match_scores) / len(job_words) if job_words else 0  # Avoid division by zero
+def job_keywords(job_query):
+    words = dict.fromkeys(tokenize(job_query))  # unique, in order
+    return [w for w in words if w not in STOPWORDS and not any(ch.isdigit() for ch in w)]
+
+# Compute skill match score (0 to 1) with a minimum threshold:
+# the share of the job's keywords that closely match (fuzzy ratio >= 0.8) a word in the resume's skills
+def skill_match_score(job_query, resume_skills, close_match=0.8, min_score=0.2):
+    job_words = job_keywords(job_query)
+    resume_words = set(tokenize(resume_skills))
+    if not job_words or not resume_words:
+        return 0
+
+    best_matches = [max(skill_similarity(job_word, word) for word in resume_words) for job_word in job_words]
+    score = sum(m for m in best_matches if m >= close_match) / len(job_words)
 
     # Apply a minimum skill relevance threshold
-    return score if score > 0.3 else 0  # If the match is weak, return 0
+    return score if score >= min_score else 0  # If the match is weak, return 0
 
 # Strict major filtering for technical roles
 def major_relevance(job_query, major):
-    relevant_majors = {"computer science", "software engineering", "data science", "artificial intelligence", "information technology"}
+    relevant_majors = ("computer science", "software engineering", "data science", "artificial intelligence", "information technology")
+    return 1 if any(m in str(major).lower() for m in relevant_majors) else 0
 
-    if any(major.lower() in relevant_majors for major in major.split()):
-        return 1  # Give full credit if the major is relevant
-    else:
-        return 0  # Exclude non-relevant majors
-
-# Experience boost with stronger weight
+# Experience boost (0 to 1), growing faster than linearly and capped at 5 years
 def experience_boost(years):
-    return (years / 5) ** 1.8  # Exponential scaling to favor experienced candidates
+    return min((years / 5) ** 1.8, 1.0)
 
 data['experience'] = data['experiencere_requirement'].apply(extract_experience)
 data['gpa'] = data['educational_results'].apply(extract_gpa)
@@ -147,40 +157,28 @@ def predict_best_resumes(job_description, model, embedder, data,
                          top_n=20, bottom_n=10):
     """
     Predicts the best and worst resumes for a given job description.
-    - Uses improved skill matching.
-    - Excludes irrelevant majors from high ranking.
-    - Experience now has a stronger boost.
+    - Each factor (skills, experience, major, GPA) is scored from 0 to 1.
+    - The final score is their weighted average, scaled to 0-10.
+    - Resumes with no meaningful skill match score 0.
+    `model` and `embedder` are kept for the planned learned scorer; the untrained
+    network is not blended in, since its output would only add noise.
     """
 
-    job_embedding = torch.tensor(embedder.encode([job_description]), dtype=torch.float32)
+    total_weight = skill_weight + experience_weight + major_weight + gpa_weight
+    scores = np.zeros(len(data))
 
-    model.eval()
-    with torch.no_grad():
-        scores = model(torch.tensor(resume_embeddings, dtype=torch.float32)).numpy().flatten()
-
-    # Normalize scores to 0-10 range
-    min_score, max_score = scores.min(), scores.max()
-    scores = 10 * (scores - min_score) / (max_score - min_score)
-
-    # Adjust scores based on weighted factors
-    for idx, row in data.iterrows():
-        exp_score = experience_boost(row['experience']) * experience_weight  # Stronger boost for experience
-        gpa_score = (row['gpa'] / 4) * gpa_weight  # Lowest weight for GPA
-
-        # Skill Match Boost (Improved)
-        skill_score = skill_match_score(job_description, row['skills']) * skill_weight
-
-        # Major Match Boost (Strict Filtering)
-        major_score = major_relevance(job_description, row['major_field_of_studies']) * major_weight
+    for i, (idx, row) in enumerate(data.iterrows()):
+        skill_score = skill_match_score(job_description, row['skills'])
 
         # Apply a minimum required skill score to eliminate bad matches
         if skill_score == 0:
-            scores[idx] = 0  # Force bad matches to have the lowest score
-        else:
-            scores[idx] += (exp_score + gpa_score + skill_score + major_score)
+            continue  # Bad matches keep the lowest score (0)
 
-    # Ensure max score is 10
-    scores = np.clip(scores, 0, 10)
+        weighted = (skill_weight * skill_score
+                    + experience_weight * experience_boost(row['experience'])
+                    + major_weight * major_relevance(job_description, row['major_field_of_studies'])
+                    + gpa_weight * row['gpa'] / 4)
+        scores[i] = 10 * weighted / total_weight
 
     # Add scores to data
     data['match_score'] = scores
